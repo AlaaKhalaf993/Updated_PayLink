@@ -1,0 +1,136 @@
+name: PayLink CI
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Cache Maven wrapper
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+
+      - name: Make Maven Wrapper Executable
+        run: chmod +x mvnw
+
+      - name: Build, Run Tests, and Check Code Style
+        run: ./mvnw -B clean verify
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f target/site/jacoco/jacoco.csv ]; then
+            awk -F, 'NR>1 {m+=$8; c+=$9} END {printf "### Line coverage: %.1f%% (%d of %d lines)\n", 100*c/(m+c), c, m+c}' target/site/jacoco/jacoco.csv >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: target/surefire-reports
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: target/site/jacoco
+
+  build-image:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker images
+        run: docker compose build
+
+  smoke-test:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Start the whole stack
+        run: |
+          cp .env.example .env
+          docker compose up -d --build
+
+      - name: Wait for the health check
+        run: bash scripts/wait-healthy.sh
+
+      - name: Prove the event path end to end
+        run: |
+          docker compose exec -T postgres psql -U paylink_user -d paylink -f /dev/stdin < scripts/demo-seed.sql
+          echo "=== payment request ==="
+          response=$(curl -fsS -X POST http://localhost:8081/api/payments \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-e2e-1' \
+            -d '{"accountId":"00000000-0000-0000-0000-0000000000d1","billerCode":"ELECTROCO","serviceCode":"ELECTRICITY","billerAccountRef":"M-1","amount":180.50}')
+          echo "$response"
+          echo "$response" | grep -q '"status":"COMPLETED"' || {
+            echo "Expected payment status COMPLETED; smoke test must not pass on UNKNOWN/FAILED."
+            exit 1
+          }
+          sleep 5
+          echo "=== notifications stored ==="
+          notification_count=$(docker compose exec -T postgres psql -U paylink_user -d paylink -tAc "SELECT COUNT(*) FROM notifications;")
+          echo "Notification rows: $notification_count"
+          test "$notification_count" -ge 1 || {
+            echo "Expected at least one notification row after the completed payment."
+            exit 1
+          }
+          docker compose exec -T postgres psql -U paylink_user -d paylink -c "SELECT status, retry_count, created_at FROM notifications ORDER BY created_at DESC LIMIT 3;"
+          echo "=== app log: events, fees, notifications ==="
+          docker compose logs app | grep -Ei "PaymentEvent|notification|commission" | tail -40 || true
+
+      - name: Show logs when it failed
+        if: failure()
+        run: docker compose logs --tail 150
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  deploy:
+    # Runs on main only, on the team laptop (self-hosted runner), once DEPLOY_ENABLED=true.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    needs: [ build-and-test, build-image, smoke-test ]
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Deploy, check health, roll back on failure
+        shell: bash
+        run: bash scripts/deploy.sh

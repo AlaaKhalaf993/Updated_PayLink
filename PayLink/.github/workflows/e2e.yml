@@ -1,0 +1,115 @@
+name: End-to-end payment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  payment-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: paylink
+          POSTGRES_USER: paylink_user
+          POSTGRES_PASSWORD: paylink_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paylink_user -d paylink"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/paylink
+      SPRING_DATASOURCE_USERNAME: paylink_user
+      SPRING_DATASOURCE_PASSWORD: paylink_password
+      PAYLINK_PAYMENTS_ENABLED: "true"
+      AQUACO_BASE_URL: http://localhost:9081
+      ELECTROCO_BASE_URL: http://localhost:9082
+      ELECTROCO_SECRET: dev-secret
+      TOPUPNET_BASE_URL: http://localhost:9083
+      PGPASSWORD: paylink_password
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Start the mock billers
+        run: |
+          PORT=9081 nohup java mocks/AquaCoMock.java > aquaco.log 2>&1 &
+          PORT=9082 ELECTROCO_SECRET=dev-secret nohup java mocks/ElectroCoMock.java > electroco.log 2>&1 &
+          PORT=9083 nohup java mocks/TopUpNetMock.java > topupnet.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sS -o /dev/null http://localhost:9082/v2/inquiry; then echo "mocks are up"; break; fi
+            sleep 1
+          done
+
+      - name: Build
+        run: mvn -B -DskipTests package
+
+      - name: Start the application
+        run: |
+          nohup java -jar target/*.jar > app.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8080/actuator/health | grep -q '"UP"'; then
+              echo "application is healthy"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "application did not become healthy"
+          tail -n 120 app.log
+          exit 1
+
+      - name: Load the demo seed
+        run: psql -h localhost -U paylink_user -d paylink -v ON_ERROR_STOP=1 -f scripts/demo-seed.sql
+
+      - name: Look up a bill before paying
+        run: |
+          response=$(curl -sS "http://localhost:8080/api/payments/inquiry?billerCode=ELECTROCO&serviceCode=ELECTRICITY&billerAccountRef=M-1")
+          echo "inquiry: $response"
+          echo "$response" | grep -q '"amountDue":180\.5' || {
+            echo "the inquiry did not return the bill"
+            tail -n 120 app.log
+            exit 1
+          }
+
+      - name: Pay one bill end to end
+        run: |
+          response=$(curl -sS -X POST http://localhost:8080/api/payments \
+            -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: e2e-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -d '{"accountId":"00000000-0000-0000-0000-0000000000d1","billerCode":"ELECTROCO","serviceCode":"ELECTRICITY","billerAccountRef":"M-1","amount":180.50}')
+          echo "response: $response"
+          echo "$response" | grep -q '"status":"COMPLETED"' || {
+            echo "the payment did not reach COMPLETED"
+            tail -n 120 app.log
+            exit 1
+          }
+
+      - name: Show the ledger after the payment
+        run: |
+          psql -h localhost -U paylink_user -d paylink -c \
+            "SELECT p.status, p.amount, p.fee_amount, p.total_amount FROM payments p;"
+          psql -h localhost -U paylink_user -d paylink -c \
+            "SELECT entry_type, available_delta, held_delta FROM ledger_entries ORDER BY created_at;"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: |
+            app.log
+            aquaco.log
+            electroco.log
+            topupnet.log

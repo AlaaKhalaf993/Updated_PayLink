@@ -1,0 +1,110 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: paylink-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-paylink}
+      POSTGRES_USER: ${POSTGRES_USER:-paylink_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paylink_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-paylink_user} -d ${POSTGRES_DB:-paylink}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: paylink-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-paylink}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-paylink}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  app:
+    build: .
+    image: paylink-app:latest
+    container_name: paylink-app
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-paylink}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-paylink_user}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-paylink_password}
+      PAYLINK_PAYMENTS_ENABLED: ${PAYLINK_PAYMENTS_ENABLED:-true}
+      PAYLINK_BROKER_ENABLED: ${PAYLINK_BROKER_ENABLED:-true}
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_PORT: "5672"
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-paylink}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-paylink}
+      AQUACO_BASE_URL: http://aquaco-mock:8081
+      ELECTROCO_BASE_URL: http://electroco-mock:8082
+      ELECTROCO_SECRET: ${ELECTROCO_SECRET:-dev-secret}
+      TOPUPNET_BASE_URL: http://topupnet-mock:8083
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      aquaco-mock:
+        condition: service_started
+      electroco-mock:
+        condition: service_started
+      topupnet-mock:
+        condition: service_started
+    healthcheck:
+      test: [ "CMD", "curl", "-fsS", "http://localhost:8080/actuator/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  aquaco-mock:
+    image: eclipse-temurin:21
+    container_name: paylink-aquaco-mock
+    command: ["java", "/mocks/AquaCoMock.java"]
+    environment:
+      PORT: "8081"
+    ports:
+      - "9081:8081"
+    volumes:
+      - ./mocks:/mocks:ro
+
+  electroco-mock:
+    image: eclipse-temurin:21
+    container_name: paylink-electroco-mock
+    command: ["java", "/mocks/ElectroCoMock.java"]
+    environment:
+      PORT: "8082"
+      ELECTROCO_SECRET: ${ELECTROCO_SECRET:-dev-secret}
+    ports:
+      - "9082:8082"
+    volumes:
+      - ./mocks:/mocks:ro
+
+  topupnet-mock:
+    image: eclipse-temurin:21
+    container_name: paylink-topupnet-mock
+    command: ["java", "/mocks/TopUpNetMock.java"]
+    environment:
+      PORT: "8083"
+      CALLBACK_URL: http://app:8080/callbacks/topupnet
+    ports:
+      - "9083:8083"
+    volumes:
+      - ./mocks:/mocks:ro
+
+volumes:
+  postgres_data:

@@ -1,0 +1,80 @@
+@startuml
+title PayLink - reconciliation path (FR-26): settlement file to difference report
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Helvetica
+skinparam defaultFontSize 13
+skinparam sequenceMessageAlign left
+skinparam responseMessageBelowArrow true
+skinparam shadowing false
+skinparam ParticipantPadding 6
+skinparam BoxPadding 8
+skinparam sequenceGroupBodyBackgroundColor #FFFFFF
+skinparam sequenceGroupBorderThickness 1
+skinparam NoteBackgroundColor #FFF8DC
+skinparam NoteBorderColor #B8860B
+
+participant "Reconciliation\nController\nPOST /settlement-files" as Web
+participant "Spring event bus" as Bus
+box "reconciliation" #EDF7ED
+participant "Reconciliation\nService\nREQUIRES_NEW" as RS
+participant "SettlementFile\nrepo" as SFR
+participant "SettlementRecord\nrepo" as SR
+participant "Report\nrepo" as RR
+participant "Difference\nrepo" as RD
+participant "PaymentsPort\n(payments)" as PP
+end box
+
+Web -> Bus : publishEvent(SettlementFileReceived)\nbillerId, fileDate, fileRef, lines[]
+note right of Bus
+  The intake endpoint stands in for the biller adapters, which will
+  publish the same event once settlement ingestion lands. The event is
+  published, not called directly, so the documented path runs.
+  DifferenceKind has four values: the three from the ER plus UNKNOWN_REFERENCE.
+end note
+Bus -> RS : reconcile(event)
+RS -> SFR : findByBillerIdAndFileDateAndBillerFileRef\n(billerId, fileDate, fileRef)
+alt file already reconciled
+  SFR --> RS : existing SettlementFile
+  RS -> RR : findBySettlementFileId(file.id())
+  RR --> RS : the report of the first run
+  RS --> Bus : same report, nothing written twice
+else new file
+  RS -> SFR : save(new SettlementFile)
+  RS -> RR : save(new ReconciliationReport)
+  loop every SettlementLine in the file
+    RS -> SR : save(SettlementRecord:\nbillerReference, amount, billerStatus)
+    RS -> PP : findByReference(billerReference)
+    alt no payment with that reference
+      PP --> RS : empty
+      RS -> RD : difference UNKNOWN_REFERENCE\n(V4 widened the CHECK)
+    else payment found
+      RS -> SR : linkToPayment(paymentId), save
+      alt status UNKNOWN
+        RS -> PP : resolveUnknown(paymentId, true)
+        RS -> RS : matched + 1
+      else status FAILED
+        RS -> RS : difference SETTLED_BUT_FAILED
+      else amounts differ
+        RS -> RS : difference AMOUNT_MISMATCH
+      else amounts equal
+        RS -> RS : matched + 1
+      end
+    end
+  end
+  loop every payments.unknownPayments() not in the file
+    RS -> RS : difference UNKNOWN_NOT_IN_FILE
+    RS -> PP : resolveUnknown(paymentId, false)
+  end
+  RS -> RD : saveAll(differences)
+  RS -> RR : recordCounts(matched, mismatches), save
+  RS --> Bus : ReconciliationReport
+end
+Bus --> Web : the listener runs on publish\n(AFTER_COMMIT, fallbackExecution = true)
+Web -> RR : findBySettlementFileId, then the differences
+Web --> Web : 200 with the report and its differences
+note over PP
+  PaymentsPort is declared in reconciliation and implemented by payments
+  (the consumer owns the port): ReconciliationPaymentsAdapter when
+  paylink.payments.enabled=true, StubPaymentsPort when it is off.
+end note
+@enduml

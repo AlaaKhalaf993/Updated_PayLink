@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="360" viewBox="0 0 1100 360" role="img" aria-labelledby="title desc">
+<title id="title">PayLink JaCoCo coverage summary</title>
+<desc id="desc">Values transcribed from the submitted JaCoCo HTML screenshot: 75 percent instruction coverage, 65 percent branch coverage, and approximately 77.8 percent line coverage. The configured line coverage gate is 70 percent and passed.</desc>
+<rect width="1100" height="360" rx="18" fill="#f7f8fa"/>
+<text x="48" y="58" font-family="Arial,sans-serif" font-size="30" font-weight="700" fill="#172033">PayLink — JaCoCo Coverage Summary</text>
+<text x="48" y="91" font-family="Arial,sans-serif" font-size="16" fill="#536176">Transcribed from the submitted JaCoCo HTML report screenshot</text>
+<g font-family="Arial,sans-serif">
+<rect x="48" y="125" width="310" height="150" rx="14" fill="#fff" stroke="#d7dde6"/>
+<text x="75" y="164" font-size="18" fill="#536176">Instruction coverage</text><text x="75" y="228" font-size="48" font-weight="700" fill="#147d54">75%</text>
+<rect x="395" y="125" width="310" height="150" rx="14" fill="#fff" stroke="#d7dde6"/>
+<text x="422" y="164" font-size="18" fill="#536176">Branch coverage</text><text x="422" y="228" font-size="48" font-weight="700" fill="#a66a12">65%</text>
+<rect x="742" y="125" width="310" height="150" rx="14" fill="#fff" stroke="#d7dde6"/>
+<text x="769" y="164" font-size="18" fill="#536176">Line coverage</text><text x="769" y="228" font-size="48" font-weight="700" fill="#147d54">77.8%</text>
+<text x="48" y="319" font-size="17" fill="#172033">Configured gate: ≥70% line coverage at bundle level — PASS</text>
+</g></svg>
